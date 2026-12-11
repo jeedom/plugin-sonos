@@ -3,6 +3,7 @@ from __future__ import annotations
 import warnings
 import asyncio
 import logging
+import time
 
 from soco import SoCo, discover, events_asyncio
 from soco.core import MUSIC_SRC_LINE_IN, MUSIC_SRC_RADIO
@@ -19,6 +20,7 @@ from sonos.data import SonosData
 from sonos.speaker import SonosSpeaker
 
 TTS_MAX_WAIT_LOOPS = 1200
+SOCO_CACHE_STATS_INTERVAL = 600
 
 
 class SonosConfig(BaseConfig):
@@ -293,9 +295,15 @@ class SonosDaemon(BaseDaemon):
         self._logger.info("Auto sync cancelled")
 
     async def _auto_update(self):
+        next_cache_stats = 0.0
         try:
             self._logger.info("Start auto update")
             while True:
+                now = time.monotonic()
+                if now >= next_cache_stats:
+                    self._log_soco_cache_stats()
+                    next_cache_stats = now + SOCO_CACHE_STATS_INTERVAL
+
                 for s in list(self._speakers.values()):
                     if not s.available:
                         continue
@@ -306,6 +314,47 @@ class SonosDaemon(BaseDaemon):
                 await asyncio.sleep(60)
         except asyncio.CancelledError:
             self._logger.info("stop auto update")
+
+    def _log_soco_cache_stats(self):
+        service_stats = {}
+        now = time.time()
+        service_names = (
+            "alarmClock",
+            "avTransport",
+            "contentDirectory",
+            "deviceProperties",
+            "renderingControl",
+            "zoneGroupTopology",
+        )
+
+        for speaker in self._speakers.values():
+            for service_name in service_names:
+                service = getattr(speaker.soco, service_name, None)
+                cache = getattr(service, "cache", None)
+                entries = getattr(cache, "_cache", None)
+                cache_lock = getattr(cache, "_cache_lock", None)
+                if entries is None:
+                    continue
+
+                if cache_lock is None:
+                    cache_entries = list(entries.values())
+                else:
+                    with cache_lock:
+                        cache_entries = list(entries.values())
+
+                total, expired = service_stats.get(service_name, (0, 0))
+                total += len(cache_entries)
+                expired += sum(expiry < now for expiry, _ in cache_entries)
+                service_stats[service_name] = (total, expired)
+
+        total_entries = sum(total for total, _ in service_stats.values())
+        expired_entries = sum(expired for _, expired in service_stats.values())
+        self._logger.info(
+            "SoCo cache stats: %s entries, %s expired; by service: %s",
+            total_entries,
+            expired_entries,
+            service_stats,
+        )
 
     async def _discover_and_sync(self):
         await self.__discover_controllers()
