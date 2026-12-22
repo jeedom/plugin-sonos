@@ -8,7 +8,7 @@ import time
 from soco import SoCo, discover, events_asyncio
 from soco.core import MUSIC_SRC_LINE_IN, MUSIC_SRC_RADIO
 import soco.config as soco_config
-from soco.data_structures import SearchResult
+from soco.data_structures import DidlFavorite, SearchResult
 from soco.exceptions import SoCoUPnPException
 from requests.exceptions import RequestException
 
@@ -53,7 +53,6 @@ class SonosDaemon(BaseDaemon):
         self._speakers: dict[str, SonosSpeaker] = {}
         self._sonos_data = SonosData()
 
-        self._favorites: list[dict] = []
         self._radios: SearchResult = []
 
     async def _on_start(self):
@@ -213,7 +212,6 @@ class SonosDaemon(BaseDaemon):
                 self._logger.warning("No answer from %s while playing favorite '%s': %s", coordinator.zone_name, title, e)
                 return
 
-        fav = next((f for f in self._favorites if f['title'] == title), None)
         if fav is None:
             self._logger.error("Favorite '%s' not found, cannot play on %s", title, speaker.zone_name)
             return
@@ -266,17 +264,19 @@ class SonosDaemon(BaseDaemon):
         coordinator.soco.add_to_queue(fav)
         coordinator.soco.play_from_queue(0)
 
-    def _play_favorite_from_controler(self, coordinator: SonosSpeaker, fav: dict):
-        if SoCo.music_source_from_uri(fav['uri']) in (MUSIC_SRC_RADIO, MUSIC_SRC_LINE_IN):
-            coordinator.soco.play_uri(fav['uri'], meta=fav['meta'] or '', title=fav['title'])
+    def _play_favorite_from_controler(self, coordinator: SonosSpeaker, fav: DidlFavorite):
+        uri = fav.get_uri()
+        meta = getattr(fav, 'resource_meta_data', None)
+        if SoCo.music_source_from_uri(uri) in (MUSIC_SRC_RADIO, MUSIC_SRC_LINE_IN):
+            coordinator.soco.play_uri(uri, meta=meta or '', title=fav.title)
             return
 
         coordinator.soco.clear_queue()
         coordinator.soco.avTransport.AddURIToQueue(
             [
                 ("InstanceID", 0),
-                ("EnqueuedURI", fav['uri']),
-                ("EnqueuedURIMetaData", fav['meta']),
+                ("EnqueuedURI", uri),
+                ("EnqueuedURIMetaData", meta),
                 ("DesiredFirstTrackNumberEnqueued", 0),
                 ("EnqueueAsNext", 0),
             ]
@@ -408,15 +408,9 @@ class SonosDaemon(BaseDaemon):
                 self._logger.info(f"Speaker {speaker.zone_name} is no more available")
 
     async def __get_favorites(self, speaker: SonosSpeaker):
-        result = await asyncio.to_thread(speaker.soco.get_sonos_favorites)
-        self._logger.info("get %s favorites out of %s", result['returned'], result['total'])
-        self._logger.debug('favorites: %s', result['favorites'])
-        self._favorites = result['favorites']
-
         results = await asyncio.to_thread(speaker.soco.music_library.get_sonos_favorites)
         self._logger.info("get %s favorites out of %s", results.number_returned, results.total_matches)
 
-        # self._logger.debug('favorites: %s', result['favorites'])
         self._sonos_data.favorites = results
         await self.add_change('favorites', list({r.title for r in results}))
 
